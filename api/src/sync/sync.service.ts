@@ -1,6 +1,7 @@
 /* The brief Sonic Hub keeps beside a person: the newest profile's key facts and a few lines, the source's apart from
    the added ones (grandma's notes for Tử vi, the book for Nhân số học). Every change queues a send in the outbox; a
-   background loop delivers it and retries until Sonic Hub has it. */
+   background loop delivers it and retries until Sonic Hub has it. The loop goes round only while the outbox holds
+   something unsent, so a service with nothing to send sends nothing and Railway can let it sleep (loop.ts). */
 import { Inject, Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { and, asc, desc, eq, isNull, lte, notInArray, or, sql } from 'drizzle-orm';
 import { BRANCHES, STEMS, canChiName, readView } from '@mystic/engine/tuvi';
@@ -16,6 +17,7 @@ import { astroBirthOf, astrologyOf } from '../astrology/astrology.service.js';
 import { BODY, LEVEL_NAME, SIGN, patternText, placementText, readAstrology } from '@mystic/engine/astrology';
 import { birthDto, birthInputOf } from '../people/birth.js';
 import { chartOf, optionsOf } from '../tuvi/tuvi.service.js';
+import { Loop } from './loop.js';
 import { SonicHubClient, SonicHubError } from './sonic-hub.client.js';
 
 const dmy = (iso: string) => { const [y, m, d] = iso.split('-').map(Number); return `${d}/${m}/${y}`; };
@@ -29,7 +31,7 @@ const quoted = or(isNull(readingSections.weight), notInArray(readingSections.wei
 @Injectable()
 export class SyncService implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger('SyncService');
-  private timer: NodeJS.Timeout | null = null;
+  private loop: Loop | null = null;
   private running = false;
 
   constructor(
@@ -40,10 +42,13 @@ export class SyncService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit(): void {
-    if (this.config.syncWorker && this.hub.configured) this.timer = setInterval(() => void this.run(), 10_000);
+    if (!this.config.syncWorker || !this.hub.configured) return;
+    this.loop = new Loop(async () => { await this.run(); return (await this.pending()) > 0; }, 10_000,
+      e => this.log.warn(`outbox round failed, trying again in 10s: ${(e as Error).message}`));
+    this.loop.wake(); // whatever an earlier run left unsent
   }
 
-  onModuleDestroy(): void { if (this.timer) clearInterval(this.timer); }
+  onModuleDestroy(): void { this.loop?.stop(); }
 
   /** a subject's profiles or readings changed: queue a brief for each linked system and each discipline it touches */
   async briefChanged(subjectId: string, alsoDisciplines: string[] = []): Promise<void> {
@@ -62,6 +67,7 @@ export class SyncService implements OnModuleInit, OnModuleDestroy {
     const [open] = await this.db.select({ id: outbox.id }).from(outbox).where(pending).limit(1);
     if (open) await this.db.update(outbox).set({ subjectId, nextAttemptAt: new Date(), attempts: 0, lastError: null }).where(eq(outbox.id, open.id));
     else await this.db.insert(outbox).values({ topic: 'brief', system, externalId, disciplineCode: discipline, subjectId });
+    this.loop?.wake();
   }
 
   /** delivers what is due; returns how many went out */
